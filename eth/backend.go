@@ -119,6 +119,8 @@ type Config = ethconfig.Config
 
 // Ethereum implements the Ethereum full node service.
 type Ethereum struct {
+	builderRegistry *builderRegistry
+
 	// core protocol objects
 	config         *ethconfig.Config
 	txPool         *txpool.TxPool
@@ -162,6 +164,11 @@ type Ethereum struct {
 // whose lifecycle will be managed by the provided node.
 func New(stack *node.Node, config *ethconfig.Config) (*Ethereum, error) {
 	// Ensure configuration values are compatible and sane
+	if mev := config.Miner.Mev; mev.Enabled != nil && *mev.Enabled {
+		if err := mev.ValidateAdmission(); err != nil {
+			return nil, err
+		}
+	}
 	if !config.SyncMode.IsValid() {
 		return nil, fmt.Errorf("invalid sync mode %d", config.SyncMode)
 	}
@@ -270,6 +277,10 @@ func New(stack *node.Node, config *ethconfig.Config) (*Ethereum, error) {
 	if config.OverrideJenner != nil {
 		chainConfig.JennerTime = config.OverrideJenner
 		overrides.OverrideJenner = config.OverrideJenner
+	}
+	if config.OverrideHooke != nil {
+		chainConfig.HookeTime = config.OverrideHooke
+		overrides.OverrideHooke = config.OverrideHooke
 	}
 	if config.OverrideBPO1 != nil {
 		chainConfig.BPO1Time = config.OverrideBPO1
@@ -491,6 +502,8 @@ func New(stack *node.Node, config *ethconfig.Config) (*Ethereum, error) {
 	eth.miner = miner.New(eth, &config.Miner, eth.handler.eventMux, eth.engine)
 	eth.miner.SetExtra(makeExtraData(config.Miner.ExtraData))
 	eth.miner.SetPrioAddresses(config.TxPool.Locals)
+
+	eth.builderRegistry = newBuilderRegistry(eth, ethAPI)
 
 	// Create voteManager instance
 	if posa, ok := eth.engine.(consensus.PoSA); ok {
@@ -893,6 +906,9 @@ func (s *Ethereum) Start() error {
 	if err := s.setupDiscovery(); err != nil {
 		return err
 	}
+	if mev := s.config.Miner.Mev; s.builderRegistry != nil && mev.Enabled != nil && *mev.Enabled {
+		s.builderRegistry.start()
+	}
 
 	// Regularly update shutdown marker
 	s.shutdownTracker.Start()
@@ -1039,6 +1055,9 @@ func (s *Ethereum) setupDiscovery() error {
 // Stop implements node.Lifecycle, terminating all internal goroutines used by the
 // Ethereum protocol.
 func (s *Ethereum) Stop() error {
+	if s.builderRegistry != nil {
+		s.builderRegistry.stop()
+	}
 	if s.miner.Mining() {
 		s.miner.TryWaitProposalDoneWhenStopping()
 	}
